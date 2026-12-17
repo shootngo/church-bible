@@ -1,0 +1,29 @@
+name: Sunday sermon notes
+on:
+  schedule:
+    # Broadway usually posts the notes around Wednesday for the coming Sunday.
+    # Check every 4 hours Wednesday through Saturday, then hourly Sunday morning (Central time).
+    - cron: "0 */4 * * 3,4,5,6"
+    - cron: "0 11,12,13,14,15,16,17 * * 0"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pypdf==5.1.0
+      - run: python tools/fetch_sermon.py
+      - name: Save new sermon notes
+        run: |
+          if [ -n "$(git status --porcelain sermons)" ]; then
+            git config user.name "sermon-bot"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add sermons/index.json
+            git commit -m "Add this week's sermon notes"
+            git push
+          fi
