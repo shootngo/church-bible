@@ -13,6 +13,8 @@ import json
 import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -30,10 +32,44 @@ BOOKS = ("Genesis Exodus Leviticus Numbers Deuteronomy Joshua Judges Ruth Samuel
 REF_RX = re.compile(r"\b((?:[1-3]\s?)?(?:%s)(?: of Solomon)?)\s+(\d{1,3})(?::(\d{1,3})(?:\s*[-–]\s*(\d{1,3}(?::\d{1,3})?))?)?" % "|".join(BOOKS))
 
 
-def get(url):
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return r.read(), r.geturl()
+RETRY_STATUSES = {408, 425, 429, 500, 502, 503, 504}
+RETRIES = 4          # total attempts
+BACKOFF = 3          # seconds before the first retry; doubles each time (3, 6, 12)
+MAX_WAIT = 60        # never sleep longer than this between attempts
+
+
+def _retry_after(err):
+    """Seconds asked for by a Retry-After header, if it is a plain number."""
+    try:
+        v = (err.headers or {}).get("Retry-After")
+        return min(float(v), MAX_WAIT) if v is not None else None
+    except Exception:
+        return None
+
+
+def get(url, retries=RETRIES, backoff=BACKOFF, sleep=time.sleep):
+    """Download url, retrying transient failures (HTTP 408/425/429/5xx, network and timeout errors)
+    with exponential backoff. Other HTTP errors (e.g. 404) are raised at once."""
+    last = None
+    for attempt in range(retries):
+        wait = backoff * (2 ** attempt)
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.read(), r.geturl()
+        except urllib.error.HTTPError as e:  # subclass of URLError, so check it first
+            if e.code not in RETRY_STATUSES and e.code < 500:
+                raise
+            last = e
+            ra = _retry_after(e)
+            if ra is not None:
+                wait = max(wait, ra)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            last = e
+        if attempt < retries - 1:
+            print("Fetch of %s failed (%s); retrying in %gs" % (url, last, min(wait, MAX_WAIT)), file=sys.stderr)
+            sleep(min(wait, MAX_WAIT))
+    raise last
 
 
 def page_text(raw_html):
@@ -72,21 +108,58 @@ def pdf_text(data):
     return "\n".join((p.extract_text() or "") for p in r.pages)
 
 
+BLANK_RX = re.compile(r"_{2,}")
+LONG_BLANK_RX = re.compile(r"_{30,}")  # full-width writing lines under each point
+POINT_RX = re.compile(r"(?:^|\s)(\d{1,2})[.)]\s+(?=[A-Za-z_])")
+FOOTER_RX = re.compile(r"\s(?:%s)\b|\s(?:(?:Dr\.|Rev\.|Pastor)\s+)?[A-Z][a-z]+ [A-Z][a-z]+,?\s+(?:Lead |Senior |Associate |Executive |Connections |Teaching )?Pastor\b|\s%s\b"
+                       % ("|".join(re.escape(p) for p in PREACHERS), re.escape(CHURCH)))
+MONTHS = "January February March April May June July August September October November December".split()
+DATE_RX = re.compile(r"\b(?:%s)\.?\s+\d{1,2},?\s+20\d\d\b" % "|".join(MONTHS))
+
+
+def _clean(s):
+    """Drop the long writing lines (long runs of underscores) and turn the short fill-in blanks into '____'."""
+    s = LONG_BLANK_RX.sub(" ", s)
+    s = BLANK_RX.sub("____", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"(?:\s*_+)+$", "", s).strip()  # a lone leftover underscore
+    return s
+
+
+def _outline_points(body):
+    """Find numbered outline points '1.' '2.' ... in order, even when they share a line with other text."""
+    marks, want = [], 1
+    for m in POINT_RX.finditer(body):
+        if int(m.group(1)) == want:
+            marks.append(m)
+            want += 1
+    pts = []
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(body)
+        p = _clean(body[m.end():end])
+        if p:
+            if "____" not in p and len(p.split()) <= 3:
+                p += " ____"
+            pts.append(p)
+    return marks, pts
+
+
 def parse(text, page_passage=""):
     lines = [re.sub(r"[ \t]+", " ", l).strip() for l in re.split(r"\n|\s\|\s", text)]
     lines = [l for l in lines if l]
+    # The PDF text often runs the title, passage, heading and point 1 together on one line,
+    # so parse the outline from the whole text as one stream of words.
+    flat = re.sub(r"\s+", " ", text.replace("\u00a0", " ")).strip()
     out = {"title": "", "preacher": "", "passage": "", "series": "", "heading": "", "points": []}
     # passage
-    for i, l in enumerate(lines):
-        m = REF_RX.search(l)
-        if m and len(l) < 90:
-            out["passage"] = re.sub(r"\s*\(.*?\)\s*$", "", m.group(0)).strip()
-            before = l[:m.start()].strip(" -:\u2013")
-            if before and len(before) > 3:
-                out["title"] = before.title() if before.isupper() else before
-            elif i > 0 and not out["title"]:
-                out["title"] = lines[i - 1]
-            break
+    ref_end = None
+    m = REF_RX.search(flat)
+    if m:
+        out["passage"] = re.sub(r"\s*\(.*?\)\s*$", "", m.group(0)).strip()
+        ref_end = m.end()
+        before = flat[:m.start()].strip(" -:\u2013")
+        if before:
+            out["title"] = before.title() if before.isupper() else before
     if not out["passage"] and page_passage:
         out["passage"] = page_passage
     if not out["title"] and lines:
@@ -100,31 +173,46 @@ def parse(text, page_passage=""):
             out["preacher"] = p
             break
     if not out["preacher"]:
-        m = re.search(r"((?:Dr\.|Rev\.|Pastor)\s+)?([A-Z][a-z]+ [A-Z][a-z]+),?\s+(?:Lead |Senior |Associate |Executive |Connections |Teaching )?Pastor", text)
+        m = re.search(r"((?:Dr\.|Rev\.|Pastor)\s+)?([A-Z][a-z]+ [A-Z][a-z]+),?\s+(?:Lead |Senior |Associate |Executive |Connections |Teaching )?Pastor", flat)
         if m:
             out["preacher"] = ((m.group(1) or "") + m.group(2)).strip()
-    # series: a line like "Nehemiah: Revive Us Again" that is not the passage
-    for l in lines:
-        if ":" in l and not REF_RX.search(l) and len(l) < 70 and not re.match(r"^\d", l):
-            a, b = l.split(":", 1)
-            if 1 <= len(a.split()) <= 4 and b.strip() and "pastor" not in l.lower() and "http" not in l.lower():
-                out["series"] = l.strip()
+    # outline: everything after the passage (and its page note) up to the preacher/church footer
+    body = flat[ref_end:] if ref_end is not None else flat
+    body = re.sub(r"^\s*\(\s*(?:pg\.?|p\.?|page)\s*\d+\s*\)", "", body, flags=re.I)
+    fm = FOOTER_RX.search(body)
+    footer = body[fm.start():] if fm else ""
+    if fm:
+        body = body[:fm.start()]
+    marks, pts = _outline_points(body)
+    if pts:
+        out["points"] = pts
+        head = _clean(body[:marks[0].start()]).rstrip(":").strip()
+        if head and head != out["title"] and not REF_RX.search(head):
+            out["heading"] = head
+    else:
+        # no numbered outline found: fall back to the older line-based guess
+        for i, l in enumerate(lines):
+            if i > 0 and l not in (out["title"],) and not REF_RX.search(l) and not BLANK_RX.fullmatch(l):
+                out["heading"] = l
                 break
-    # outline
-    first_point = None
-    for i, l in enumerate(lines):
-        m = re.match(r"^(\d{1,2})[.)]\s*([A-Za-z_].*)$", l)
-        if m and not REF_RX.match(l):
-            p = re.sub(r"_{2,}", "____", m.group(2)).strip()
-            if "____" not in p and len(p.split()) <= 3:
-                p += " ____"
-            out["points"].append(p)
-            if first_point is None:
-                first_point = i
-    if first_point:
-        cand = lines[first_point - 1]
-        if cand not in (out["title"],) and not REF_RX.search(cand):
-            out["heading"] = cand
+    # series: a line like "Nehemiah: Revive Us Again" in the footer, before the date
+    tail = footer
+    dm = DATE_RX.search(tail)
+    if dm:
+        tail = tail[:dm.start()]
+    tail = tail.replace("|", " ")
+    tail = re.sub(r"\s+", " ", tail).strip()
+    sm = re.search(r"(?:^|Church\s|Pastor\s)((?:[1-3]\s)?[A-Z][\w' ]{0,30}?:\s*[A-Z][^:|]{1,50})$", tail)
+    if sm and not REF_RX.search(sm.group(1)):
+        out["series"] = sm.group(1).strip()
+    if not out["series"]:
+        for l in lines:
+            if ":" in l and not REF_RX.search(l) and len(l) < 70 and not re.match(r"^\d", l) and l.rstrip().endswith(":") is False:
+                a, b = l.split(":", 1)
+                if 1 <= len(a.split()) <= 4 and b.strip() and "pastor" not in l.lower() and "http" not in l.lower() \
+                        and l.strip() not in (out["heading"], out["heading"] + ":"):
+                    out["series"] = l.strip()
+                    break
     return out
 
 
