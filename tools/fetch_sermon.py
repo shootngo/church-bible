@@ -225,7 +225,17 @@ def main():
     if m:
         pm = REF_RX.search(m.group(1))
         page_passage = pm.group(0) if pm else ""
+    # Temporary check: show what the church page is serving to this job.
+    print("PASSAGE ON PAGE:", page_passage)
+    for href, label in re.findall(r'href="([^"]+)"[^>]*>(.*?)</a>', raw, re.I | re.S):
+        label = " ".join(re.sub(r"<[^>]+>", " ", label).split())
+        if re.search(r"sermon|note|\.pdf|/s/", href + " " + label, re.I):
+            print("LINK:", repr(label[:80]), href)
+    for line in txt.splitlines():
+        if re.search(r"(December|January)\s+\d|Sunday.s Sermon|Sermon Notes", line):
+            print("TEXT:", line[:160])
     pdf = find_pdf(raw, base)
+    print("CHOSEN:", pdf)
     rec = {"date": date_from(pdf), "church": CHURCH, "pdf": pdf or "", "source": GUIDE_URL}
     if pdf:
         data, final = get(pdf)
